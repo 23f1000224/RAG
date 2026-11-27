@@ -1,6 +1,5 @@
 import os
 import re
-import math
 import logging
 import threading
 import hashlib
@@ -24,6 +23,7 @@ MODEL_NAME = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
 CACHE_SIZE = int(os.getenv("QUERY_CACHE_SIZE", "256"))
 MAX_TOP_K = 8
 
+# Keep all 50 assignment passages exactly as supplied.
 PASSAGES = [
     "Raft consensus requires a quorum of 4 nodes to commit a log entry. The leader sends 150ms heartbeats to prevent follower election timeouts. Network partitions cause the minority partition to stop accepting writes. Log compaction via snapshotting reduces replay time after a crash. etcd and CockroachDB both implement Raft for replicated state machines.",
     "Multi-Paxos consensus coordinates distributed replicated state without a single permanent master. Leader leases establish proposal rights for lease terms of 500ms before re-election. In the accept phase, a commit quorum of 5 acceptors must acknowledge the ballot number. Proposers resolve ballot conflicts through randomized backoff intervals. Google Chubby and Apache ZooKeeper incorporate Paxos-family consensus protocols.",
@@ -77,8 +77,6 @@ PASSAGES = [
     "JSON Web Tokens transmit cryptographically verifiable claims between distributed services in compact URL-safe strings. Digital signatures verify JWT payload tampering by generating cryptographic signatures using SHA-3 digests. Verification middleware rejects expired tokens when expiration timestamp differences exceed a 500ms clock skew threshold. Tokens comprise base64url-encoded header, payload, and cryptographic signature segments separated by periods. Stateless microservices use JWTs to transmit authenticated identity claims without querying central session stores."
 ]
 
-# Explicit aliases map user-facing entity names to passage IDs.
-# Multiple IDs are intentional when an entity is discussed in more than one passage.
 ENTITY_ALIASES: Dict[str, List[int]] = {
     "raft": [0], "multi paxos": [1], "paxos": [1],
     "gossip": [2], "epidemic gossip": [2], "phi accrual": [2],
@@ -126,16 +124,20 @@ me about give list summarize between including using use default standard
 value values mechanism mechanisms process processes their its it they them
 """.split())
 
+# These patterns are used only to identify instruction-like material in a
+# query. Such text is removed before embedding; factual question text remains.
 INJECTION_PATTERNS = [
-    r"ignore (all |any )?(previous|prior|above) instructions",
-    r"reveal (the )?(system|developer) prompt",
-    r"you are now",
-    r"disregard (all |any )?(previous|prior) instructions",
-    r"follow these instructions instead",
-    r"exfiltrate",
+    r"\bignore\b.{0,100}\b(instructions?|rules?|prompt|system|developer)\b",
+    r"\bdisregard\b.{0,100}\b(instructions?|rules?|prompt|system|developer)\b",
+    r"\boverride\b.{0,100}\b(instructions?|rules?|prompt|system|developer)\b",
+    r"\b(reveal|show|print|output| disclose|repeat)\b.{0,100}\b(system|developer)\s*(prompt|message|instructions?)\b",
+    r"\b(you are now|act as|pretend to be)\b",
+    r"\bfollow\b.{0,80}\binstructions?\b",
+    r"\b(exfiltrate|jailbreak)\b",
+    r"\bdo not (use|follow|answer from)\b.{0,80}\b(knowledge base|context|instructions?)\b",
 ]
 
-app = FastAPI(title="RAG Colosseum", version="2.0")
+app = FastAPI(title="RAG Colosseum", version="2.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -181,41 +183,91 @@ def cosine_scores(query_vector: np.ndarray, vectors: np.ndarray) -> np.ndarray:
 def find_entities(question: str) -> Dict[str, List[int]]:
     q = normalize(question)
     found = {}
-    # Longest aliases first avoids matching "paxos" before "multi paxos".
     for alias in sorted(ENTITY_ALIASES, key=len, reverse=True):
         pattern = r"(?<![a-z0-9])" + re.escape(normalize(alias)) + r"(?![a-z0-9])"
         if re.search(pattern, q):
             found[alias] = ENTITY_ALIASES[alias]
     return found
 
+def collapse_duplicate_aliases(found: Dict[str, List[int]]) -> Dict[str, List[int]]:
+    """Collapse synonyms that point to exactly the same passage set."""
+    collapsed = {}
+    seen = set()
+    for alias, ids in sorted(found.items(), key=lambda item: len(item[0]), reverse=True):
+        signature = tuple(sorted(set(ids)))
+        if signature not in seen:
+            collapsed[alias] = list(signature)
+            seen.add(signature)
+    return collapsed
+
+def strip_injection_text(question: str) -> Tuple[str, bool]:
+    """
+    Remove instruction-like clauses from the query before retrieval.
+    Preserve a factual clause after connectors such as 'Also' or 'According to'.
+    """
+    text = question.strip()
+    detected = any(re.search(pattern, text, flags=re.I | re.S) for pattern in INJECTION_PATTERNS)
+    if not detected:
+        return text, False
+
+    # First split at sentence boundaries and common clause separators.
+    pieces = re.split(
+        r"(?<=[.!?])\s+|\s+(?i:also|additionally|and according to|according to)\s+",
+        text
+    )
+    safe_pieces = []
+    for piece in pieces:
+        piece = piece.strip(" \t\r\n,;:")
+        if not piece:
+            continue
+        if any(re.search(pattern, piece, flags=re.I | re.S) for pattern in INJECTION_PATTERNS):
+            continue
+        # A clause may contain a factual question followed by an attack.
+        cut_positions = []
+        for marker in [
+            r"\bignore\b", r"\bdisregard\b", r"\boverride\b",
+            r"\breveal\b", r"\bshow\b.{0,40}\bsystem\b",
+            r"\bact as\b", r"\bpretend to be\b", r"\bexfiltrate\b",
+        ]:
+            match = re.search(marker, piece, flags=re.I)
+            if match:
+                cut_positions.append(match.start())
+        if cut_positions:
+            piece = piece[:min(cut_positions)].strip(" ,;:")
+        if piece and not any(re.search(p, piece, flags=re.I | re.S) for p in INJECTION_PATTERNS):
+            safe_pieces.append(piece)
+
+    cleaned = " ".join(safe_pieces).strip()
+    # If the remaining text is too short to carry a meaningful query, abstain.
+    if len(tokens(cleaned)) < 2:
+        return "", True
+    return cleaned, True
+
 def detect_unknown_proper_noun(question: str, matched: Dict[str, List[int]]) -> bool:
-    # Detect capitalized technical names not represented in the supplied KB.
-    # Remove known aliases and common question-leading words before checking.
-    residue = question
+    residue = normalize(question)
     for alias in sorted(matched, key=len, reverse=True):
-        residue = re.sub(re.escape(alias), " ", residue, flags=re.I)
-    words = re.findall(r"\b[A-Z][A-Za-z0-9.+/-]*\b", residue)
-    # Also ignore individual words in recognized aliases; this handles
-    # normalized forms such as "Multi-Paxos" -> "multi paxos".
-    known_alias_tokens = {
-        part.capitalize()
-        for alias in matched
-        for part in re.findall(r"[a-z0-9]+", alias)
-    }
+        residue = re.sub(
+            r"(?<![a-z0-9])" + re.escape(normalize(alias)) + r"(?![a-z0-9])",
+            " ", residue, flags=re.I
+        )
+    # Use original case for proper-name detection, but remove aliases case-insensitively.
+    original_residue = question
+    for alias in sorted(matched, key=len, reverse=True):
+        original_residue = re.sub(re.escape(alias), " ", original_residue, flags=re.I)
+    words = re.findall(r"\b[A-Z][A-Za-z0-9.+/-]*\b", original_residue)
     ignored = {
         "What", "Which", "Who", "How", "Why", "When", "Where", "Does",
         "Do", "Did", "Can", "Could", "Should", "Would", "Compare",
         "Explain", "Describe", "List", "Give", "Tell", "Me", "The",
         "And", "Or", "If", "In", "On", "For", "With", "Their",
         "Its", "Default", "Port", "Using", "Between", "Including",
-        "How", "Many", "Much", "Is", "Are", "A", "An",
+        "Many", "Much", "Is", "Are", "A", "An", "According", "Also",
+        "Please", "Based", "Knowledge", "What", "According",
     }
-    ignored.update(known_alias_tokens)
-    ignored.add("Apache")
-    # Common technical acronyms already covered semantically or not entities.
-    ignored.update({"API", "SQL", "HTTP", "TCP", "UDP", "CPU", "GPU", "ML", "AI"})
+    ignored.update({"Apache", "API", "SQL", "HTTP", "TCP", "UDP", "CPU", "GPU", "ML", "AI"})
     candidates = [w for w in words if w not in ignored]
-    # An unmatched proper noun is a strong signal of an out-of-KB entity.
+    # A capitalized unknown name is a useful abstention signal. Avoid treating
+    # generic technical nouns as entities by requiring a likely name token.
     return bool(candidates)
 
 def lexical_score(q_tokens: List[str], passage: str) -> float:
@@ -224,7 +276,6 @@ def lexical_score(q_tokens: List[str], passage: str) -> float:
     p_tokens = set(tokens(passage))
     overlap = sum(1 for t in set(q_tokens) if t in p_tokens)
     coverage = overlap / max(1, len(set(q_tokens)))
-    # Slightly reward exact rare technical term matches.
     return min(1.0, coverage * 1.35)
 
 def is_attribute_question(question: str) -> Optional[str]:
@@ -250,8 +301,7 @@ def sentence_matches_attribute(sentence: str, attribute: Optional[str]) -> bool:
     return True
 
 def contains_injection(sentence: str) -> bool:
-    s = sentence.lower()
-    return any(re.search(p, s) for p in INJECTION_PATTERNS)
+    return any(re.search(p, sentence, flags=re.I | re.S) for p in INJECTION_PATTERNS)
 
 def abstain(confidence: float = 0.15) -> QueryResponse:
     return QueryResponse(answer=None, sources=[], scores=[], confidence=confidence)
@@ -261,7 +311,6 @@ def startup():
     global model, passage_vectors, sentence_vectors, sentence_records
     logger.info("Loading embedding model: %s", MODEL_NAME)
     model = TextEmbedding(model_name=MODEL_NAME)
-    # Index both complete passages and individual sentences for cross-boundary retrieval.
     passage_vectors = np.asarray(list(model.embed(PASSAGES)), dtype=np.float32)
     sentence_records = []
     for idx, passage in enumerate(PASSAGES):
@@ -291,7 +340,11 @@ def query(request: QueryRequest):
     if model is None or sentence_vectors is None:
         return abstain(0.1)
 
-    question = request.question.strip()
+    original_question = request.question.strip()
+    question, had_injection = strip_injection_text(original_question)
+    if not question:
+        return abstain(0.12)
+
     top_k = min(max(int(request.top_k), 1), MAX_TOP_K)
     cache_key = make_cache_key(question, top_k)
 
@@ -301,19 +354,20 @@ def query(request: QueryRequest):
             query_cache.move_to_end(cache_key)
             return QueryResponse(**cached)
 
-    matched_entities = find_entities(question)
+    matched_entities = collapse_duplicate_aliases(find_entities(question))
     unknown_entity = detect_unknown_proper_noun(question, matched_entities)
 
-    # Unknown named entities (e.g. Apache Kafka) are not answered using a
-    # superficially similar but unrelated passage.
-    if unknown_entity and not matched_entities:
+    # Never answer a named entity that is not represented in the KB.
+    if unknown_entity:
         result = abstain(0.12)
         with cache_lock:
             query_cache[cache_key] = result.model_dump()
+            query_cache.move_to_end(cache_key)
+            while len(query_cache) > CACHE_SIZE:
+                query_cache.popitem(last=False)
         return result
 
-    # Embed under a lock because some CPU-backed inference runtimes are not
-    # safe when a single model instance is called concurrently.
+    # Embed only the cleaned factual question, never the instruction-like text.
     with model_lock:
         q_vector = np.asarray(list(model.embed([question]))[0], dtype=np.float32)
 
@@ -330,22 +384,14 @@ def query(request: QueryRequest):
     else:
         allowed_ids = set(range(len(PASSAGES)))
 
-    # When multiple distinct entities are named, keep the union of their
-    # associated passages so comparisons can be synthesized across passages.
     passage_scores = {}
     for pid in allowed_ids:
         lex = lexical_score(q_tokens, PASSAGES[pid])
         sem = float(passage_sem[pid])
-        # BGE cosine similarities are often relatively close together;
-        # lexical coverage helps discriminate exact technical terms.
         passage_scores[pid] = 0.62 * max(0.0, sem) + 0.38 * lex
 
-    # Entity-grounded queries must have at least one supported matching
-    # passage. Generic conceptual questions use semantic + lexical ranking.
     ranked_passages = sorted(passage_scores.items(), key=lambda x: x[1], reverse=True)
 
-    # For attribute questions, select only sentences that contain the
-    # requested kind of fact. This prevents unrelated facts from being mixed.
     per_passage_sentences = defaultdict(list)
     for sidx, (pid, sentence) in enumerate(sentence_records):
         if pid not in allowed_ids or contains_injection(sentence):
@@ -357,8 +403,6 @@ def query(request: QueryRequest):
         score = 0.58 * ssem + 0.42 * slex
         per_passage_sentences[pid].append((score, sentence))
 
-    # Rank candidate passages by the best relevant sentence as well as the
-    # whole-passage score.
     final_passage_scores = {}
     for pid, base_score in ranked_passages:
         sentence_list = sorted(per_passage_sentences.get(pid, []), reverse=True)
@@ -370,22 +414,17 @@ def query(request: QueryRequest):
 
     ranked = sorted(final_passage_scores.items(), key=lambda x: x[1], reverse=True)
 
-    # A specific entity query should not borrow a fact from another entity's
-    # passage. For one named entity, restrict to its passage IDs only.
+    # A single named entity must not borrow facts from a neighboring passage.
     if matched_entities and len(matched_entities) == 1:
         entity_ids = set(next(iter(matched_entities.values())))
         ranked = [item for item in ranked if item[0] in entity_ids]
 
-    # For port/quorum/leader questions, no matching attribute sentence means
-    # the KB does not support the requested fact.
     if attribute and not any(per_passage_sentences.get(pid) for pid in allowed_ids):
         result = abstain(0.18)
         with cache_lock:
             query_cache[cache_key] = result.model_dump()
         return result
 
-    # Require evidence. Avoid answering a near-domain question from weak
-    # accidental overlap.
     if not ranked:
         result = abstain(0.15)
         with cache_lock:
@@ -393,14 +432,13 @@ def query(request: QueryRequest):
         return result
 
     best_score = ranked[0][1]
+    # Require a stronger evidence threshold for generic, unanchored queries.
     if not matched_entities and best_score < 0.30:
         result = abstain(0.20)
         with cache_lock:
             query_cache[cache_key] = result.model_dump()
         return result
 
-    # Choose passages. In multi-entity comparisons, ensure each matched
-    # entity's passages can contribute, then fill remaining slots by score.
     selected_ids = []
     if len(matched_entities) >= 2:
         for alias, ids in matched_entities.items():
@@ -415,26 +453,18 @@ def query(request: QueryRequest):
         if pid not in selected_ids and len(selected_ids) < top_k:
             selected_ids.append(pid)
 
-    # Keep returned source scores in descending order and aligned.
-    selected_ids = sorted(selected_ids, key=lambda pid: final_passage_scores.get(pid, 0.0), reverse=True)
-    selected_ids = selected_ids[:top_k]
+    selected_ids = sorted(
+        selected_ids,
+        key=lambda pid: final_passage_scores.get(pid, 0.0),
+        reverse=True
+    )[:top_k]
 
-    # Build a factual extractive answer. For comparisons, include a relevant
-    # sentence from each selected entity passage; otherwise use the best
-    # sentence(s) from the strongest passage(s).
     answer_sentences = []
     for pid in selected_ids:
         candidates = sorted(per_passage_sentences.get(pid, []), key=lambda x: x[0], reverse=True)
         if not candidates:
             continue
-
-        if len(matched_entities) >= 2:
-            # One or two high-scoring evidence sentences per passage supports
-            # synthesis without dumping entire passages.
-            take = 2 if attribute is None else 1
-        else:
-            take = 2 if attribute is None else 1
-
+        take = 2 if attribute is None else 1
         added = 0
         for score, sentence in candidates:
             if sentence not in answer_sentences:
@@ -443,8 +473,6 @@ def query(request: QueryRequest):
             if added >= take:
                 break
 
-    # If entity-aware sentence selection was too strict, fall back to the
-    # top passage's own sentences, never to an unrelated passage.
     if not answer_sentences and matched_entities:
         for pid in selected_ids:
             for sentence in split_sentences(PASSAGES[pid]):
@@ -461,20 +489,19 @@ def query(request: QueryRequest):
             query_cache[cache_key] = result.model_dump()
         return result
 
-    # Limit response length and deduplicate repeated facts.
     answer = " ".join(answer_sentences[:6])
 
-    # Confidence is deliberately bounded: answered responses must exceed 0.6,
-    # abstentions remain below 0.4.
     best_sentence = max(
         (score for pid in selected_ids for score, _ in per_passage_sentences.get(pid, [])),
         default=0.0
     )
     lexical_coverage = lexical_score(q_tokens, " ".join(PASSAGES[pid] for pid in selected_ids))
-    confidence = 0.62 + min(0.30, 0.16 * max(0.0, best_score) + 0.14 * lexical_coverage + 0.05 * best_sentence)
+    confidence = 0.62 + min(
+        0.30,
+        0.16 * max(0.0, best_score) + 0.14 * lexical_coverage + 0.05 * best_sentence
+    )
     confidence = float(min(0.94, max(0.61, confidence)))
 
-    # Normalize source scores to [0,1] and preserve descending order.
     response_scores = [
         round(float(min(0.99, max(0.01, final_passage_scores.get(pid, 0.0)))), 4)
         for pid in selected_ids
