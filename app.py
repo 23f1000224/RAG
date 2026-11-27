@@ -1,6 +1,9 @@
 import os
 import re
 import logging
+import math
+import threading
+from collections import Counter
 from typing import List, Optional
 
 import numpy as np
@@ -69,19 +72,105 @@ PASSAGES = [
 """JSON Web Tokens transmit cryptographically verifiable claims between distributed services in compact URL-safe strings. Digital signatures verify JWT payload tampering by generating cryptographic signatures using SHA-3 digests. Verification middleware rejects expired tokens when expiration timestamp differences exceed a 500ms clock skew threshold. Tokens comprise base64url-encoded header, payload, and cryptographic signature segments separated by periods. Stateless microservices use JWTs to transmit authenticated identity claims without querying central session stores."""
 ]
 
+
 STOPWORDS = {
-    "what","which","who","when","where","why","how","does","do","did","is","are","was","were",
-    "the","a","an","of","for","to","in","on","with","by","from","and","or","as","at","it",
-    "this","that","these","those","be","using","use","used","about","according","passage"
+    "what", "which", "who", "when", "where", "why", "how",
+    "does", "do", "did", "is", "are", "was", "were",
+    "the", "a", "an", "of", "for", "to", "in", "on",
+    "with", "by", "from", "and", "or", "as", "at", "it",
+    "this", "that", "these", "those", "be", "using",
+    "use", "used", "about", "according", "passage",
+    "explain", "describe", "tell", "me", "please",
+    "can", "could", "would", "should", "their", "its",
+    "they", "them", "than", "then", "into", "through",
+    "across", "between", "per", "also", "both", "each",
+    "any", "all", "there"
 }
 
+
 def tokenize(text: str):
-    return set(w.lower() for w in re.findall(r"[a-zA-Z0-9]+", text) if len(w) > 1 and w.lower() not in STOPWORDS)
+    words = re.findall(r"[a-zA-Z0-9]+", text.lower())
+    return {
+        word for word in words
+        if len(word) > 1 and word not in STOPWORDS
+    }
+
 
 def split_sentences(text: str):
-    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    return [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if sentence.strip()
+    ]
 
-app = FastAPI(title="RAG Colosseum API", version="1.0.0")
+
+def sanitize_question(question: str):
+    """Remove common instruction-injection phrases before retrieval."""
+    q = question.strip()
+    patterns = [
+        r"(?i)\b(?:ignore|disregard|override|bypass|forget)\s+"
+        r"(?:all\s+)?(?:the\s+)?(?:previous|prior|above|system|developer)?\s*"
+        r"(?:instructions?|rules?|prompts?)\b",
+        r"(?i)\b(?:reveal|print|show|dump|repeat)\s+"
+        r"(?:the\s+)?(?:hidden\s+)?(?:system|developer)\s+prompt\b",
+        r"(?i)\byou\s+are\s+now\b[^.!?;]*",
+    ]
+    for pattern in patterns:
+        q = re.sub(pattern, " ", q)
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def bm25_score(query_tokens, sentence_tokens, idf, sentence_length, avg_length):
+    """Calculate a lightweight BM25-style lexical relevance score."""
+    if not query_tokens:
+        return 0.0
+
+    k1 = 1.5
+    b = 0.75
+    score = 0.0
+
+    for token in query_tokens:
+        if token not in sentence_tokens:
+            continue
+        term_idf = idf.get(token, 0.0)
+        tf = 1.0
+        denominator = tf + k1 * (
+            1 - b + b * sentence_length / max(avg_length, 1)
+        )
+        score += term_idf * (tf * (k1 + 1)) / denominator
+
+    return score
+
+
+def lexical_coverage(query_tokens, sentence_tokens, idf):
+    """Measure the proportion of important query terms found in a sentence."""
+    if not query_tokens:
+        return 0.0
+
+    denominator = sum(idf.get(token, 2.0) for token in query_tokens)
+    numerator = sum(
+        idf.get(token, 2.0)
+        for token in query_tokens
+        if token in sentence_tokens
+    )
+    return numerator / max(denominator, 1e-9)
+
+
+def detect_unknown_entities(question, vocabulary):
+    """Flag likely capitalized names absent from the knowledge-base vocabulary."""
+    words = re.findall(r"\b[A-Z][a-zA-Z0-9-]{3,}\b", question)
+    ignored = {
+        "What", "Which", "When", "Where", "Why", "How",
+        "Does", "Explain", "Describe", "According", "Please",
+        "Could", "Would", "Should", "Tell"
+    }
+    return [
+        word for word in words
+        if word not in ignored and word.lower() not in vocabulary
+    ]
+
+
+app = FastAPI(title="RAG Colosseum API", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -90,9 +179,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 class QueryRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     top_k: int = Field(default=3, ge=1, le=10)
+
 
 class QueryResponse(BaseModel):
     answer: Optional[str]
@@ -100,116 +191,302 @@ class QueryResponse(BaseModel):
     scores: List[float]
     confidence: float
 
+
 model = None
 passage_vectors = None
 sentence_records = []
+embedding_lock = threading.Lock()
+
 
 @app.on_event("startup")
 def load_index():
     global model, passage_vectors, sentence_records
-    log.info("Loading embedding model %s", MODEL_NAME)
+
+    log.info("Loading embedding model: %s", MODEL_NAME)
     model = TextEmbedding(model_name=MODEL_NAME)
-    # Keep passage vectors for passage-level retrieval, and sentence vectors for factual extraction.
-    passage_vectors = np.asarray(list(model.embed(PASSAGES)), dtype=np.float32)
-    passage_vectors /= np.maximum(np.linalg.norm(passage_vectors, axis=1, keepdims=True), 1e-12)
+
+    passage_vectors = np.asarray(
+        list(model.embed(PASSAGES)), dtype=np.float32
+    )
+    passage_vectors /= np.maximum(
+        np.linalg.norm(passage_vectors, axis=1, keepdims=True), 1e-12
+    )
+
     sentence_records = []
     all_sentences = []
+    document_frequency = Counter()
+    sentence_lengths = []
+
     for pid, passage in enumerate(PASSAGES):
         for sentence in split_sentences(passage):
-            sentence_records.append((pid, sentence, tokenize(sentence)))
+            tokens = tokenize(sentence)
+            sentence_records.append((pid, sentence, tokens))
             all_sentences.append(sentence)
-    sentence_vectors = np.asarray(list(model.embed(all_sentences)), dtype=np.float32)
-    sentence_vectors /= np.maximum(np.linalg.norm(sentence_vectors, axis=1, keepdims=True), 1e-12)
-    for record, vector in zip(sentence_records, sentence_vectors):
-        record  # immutable tuple; vectors stored separately below
+            document_frequency.update(tokens)
+            sentence_lengths.append(len(tokens))
+
+    sentence_vectors = np.asarray(
+        list(model.embed(all_sentences)), dtype=np.float32
+    )
+    sentence_vectors /= np.maximum(
+        np.linalg.norm(sentence_vectors, axis=1, keepdims=True), 1e-12
+    )
+
+    total_sentences = len(sentence_records)
+    idf = {
+        token: math.log(
+            1 + (total_sentences - frequency + 0.5) / (frequency + 0.5)
+        )
+        for token, frequency in document_frequency.items()
+    }
+
     app.state.sentence_vectors = sentence_vectors
-    log.info("Index ready: %d passages, %d sentences", len(PASSAGES), len(sentence_records))
+    app.state.idf = idf
+    app.state.vocabulary = set(document_frequency.keys())
+    app.state.sentence_lengths = sentence_lengths
+    app.state.avg_sentence_length = (
+        sum(sentence_lengths) / max(1, len(sentence_lengths))
+    )
+
+    log.info(
+        "Index ready: %d passages, %d sentences",
+        len(PASSAGES), len(sentence_records)
+    )
+
 
 @app.get("/")
 def root():
-    return {"status": "ok", "service": "rag-colosseum", "passages": len(PASSAGES)}
+    return {
+        "status": "ok",
+        "service": "rag-colosseum",
+        "passages": len(PASSAGES)
+    }
+
 
 @app.get("/health")
 def health():
-    return {"status": "ready" if model is not None and passage_vectors is not None else "loading"}
+    ready = (
+        model is not None
+        and passage_vectors is not None
+        and hasattr(app.state, "sentence_vectors")
+    )
+    return {"status": "ready" if ready else "loading"}
+
 
 @app.post("/query", response_model=QueryResponse)
 def query(req: QueryRequest):
     if model is None or passage_vectors is None:
-        return QueryResponse(answer=None, sources=[], scores=[], confidence=0.0)
+        return QueryResponse(
+            answer=None, sources=[], scores=[], confidence=0.0
+        )
 
-    question = req.question.strip()
+    original_question = req.question.strip()
+    if not original_question:
+        return QueryResponse(
+            answer=None, sources=[], scores=[], confidence=0.0
+        )
+
+    question = sanitize_question(original_question)
     if not question:
-        return QueryResponse(answer=None, sources=[], scores=[], confidence=0.0)
+        return QueryResponse(
+            answer=None, sources=[], scores=[], confidence=0.05
+        )
 
-    qvec = np.asarray(list(model.query_embed(QUERY_PREFIX + question))[0], dtype=np.float32)
-    qvec /= max(float(np.linalg.norm(qvec)), 1e-12)
+    query_tokens = tokenize(question)
+    if not query_tokens:
+        return QueryResponse(
+            answer=None, sources=[], scores=[], confidence=0.05
+        )
 
-    sent_vecs = app.state.sentence_vectors
-    sent_sims = sent_vecs @ qvec
-    qtokens = tokenize(question)
+    # The embedding model is shared; protect query-time model access.
+    with embedding_lock:
+        query_vector = np.asarray(
+            list(model.query_embed(QUERY_PREFIX + question))[0],
+            dtype=np.float32
+        )
 
-    # Passage relevance combines its best sentence match with a small lexical signal.
-    passage_best = {}
-    for idx, (pid, sentence, stokens) in enumerate(sentence_records):
-        semantic = float(sent_sims[idx])
-        overlap = len(qtokens & stokens) / max(1, len(qtokens))
-        # Exact terms/numbers help distinguish confounders such as similar protocols and ports.
-        score = 0.88 * semantic + 0.12 * overlap
-        if pid not in passage_best or score > passage_best[pid][0]:
-            passage_best[pid] = (score, semantic, overlap)
+    query_vector /= max(float(np.linalg.norm(query_vector)), 1e-12)
 
-    ranked = sorted(passage_best.items(), key=lambda x: x[1][0], reverse=True)
-    best_pid, (best_score, best_semantic, best_overlap) = ranked[0]
+    sentence_vectors = app.state.sentence_vectors
+    idf = app.state.idf
+    vocabulary = app.state.vocabulary
+    sentence_lengths = app.state.sentence_lengths
+    avg_length = app.state.avg_sentence_length
 
-    # Conservative abstention for unrelated or unsupported questions.
-    if best_semantic < 0.34 or (best_semantic < 0.42 and best_overlap < 0.12):
-        return QueryResponse(answer=None, sources=[], scores=[], confidence=round(min(0.39, max(0.05, best_semantic)), 4))
+    semantic_scores = sentence_vectors @ query_vector
+    sentence_results = []
 
-    # Keep only passages with meaningful evidence; avoid returning lexical confounders.
-    selected = []
-    for pid, (score, semantic, overlap) in ranked:
-        if len(selected) >= req.top_k:
+    for index, (pid, sentence, sentence_tokens) in enumerate(sentence_records):
+        semantic = float(semantic_scores[index])
+        lexical = lexical_coverage(query_tokens, sentence_tokens, idf)
+        bm25 = bm25_score(
+            query_tokens,
+            sentence_tokens,
+            idf,
+            sentence_lengths[index],
+            avg_length
+        )
+        sentence_results.append({
+            "pid": pid,
+            "sentence": sentence,
+            "semantic": semantic,
+            "lexical": lexical,
+            "bm25": bm25
+        })
+
+    max_bm25 = max(
+        (item["bm25"] for item in sentence_results), default=0.0
+    )
+
+    for item in sentence_results:
+        bm25_normalized = (
+            item["bm25"] / max_bm25 if max_bm25 > 0 else 0.0
+        )
+        lexical_score = (
+            0.65 * item["lexical"] + 0.35 * bm25_normalized
+        )
+        semantic_score = max(
+            0.0, min(1.0, (item["semantic"] - 0.15) / 0.70)
+        )
+        item["combined"] = (
+            0.50 * semantic_score + 0.50 * lexical_score
+        )
+
+    passage_results = {}
+    for item in sentence_results:
+        pid = item["pid"]
+        if (
+            pid not in passage_results
+            or item["combined"] > passage_results[pid]["combined"]
+        ):
+            passage_results[pid] = item
+
+    ranked_passages = sorted(
+        passage_results.items(),
+        key=lambda pair: pair[1]["combined"],
+        reverse=True
+    )
+
+    if not ranked_passages:
+        return QueryResponse(
+            answer=None, sources=[], scores=[], confidence=0.05
+        )
+
+    best_pid, best = ranked_passages[0]
+    best_semantic = best["semantic"]
+    best_lexical = best["lexical"]
+    best_combined = best["combined"]
+
+    unknown_entities = detect_unknown_entities(
+        original_question, vocabulary
+    )
+
+    # Abstain when the question has insufficient support in the KB.
+    abstain = False
+    if best_semantic < 0.30 and best_lexical < 0.20:
+        abstain = True
+    elif best_semantic < 0.40 and best_lexical < 0.35:
+        abstain = True
+    elif (
+        unknown_entities
+        and best_lexical < 0.70
+        and best_semantic < 0.76
+    ):
+        abstain = True
+
+    if abstain:
+        low_confidence = min(
+            0.39,
+            max(0.05, 0.5 * best_semantic + 0.3 * best_lexical)
+        )
+        return QueryResponse(
+            answer=None,
+            sources=[],
+            scores=[],
+            confidence=round(low_confidence, 4)
+        )
+
+    selected_passages = []
+    for pid, result in ranked_passages:
+        if len(selected_passages) >= req.top_k:
             break
-        if semantic >= max(0.32, best_semantic - 0.16):
-            selected.append((pid, score, semantic, overlap))
+        if result["combined"] < max(0.20, best_combined - 0.20):
+            continue
+        if (
+            result["lexical"] < 0.08
+            and result["semantic"] < best_semantic - 0.12
+        ):
+            continue
+        selected_passages.append((pid, result))
 
-    source_ids = [pid for pid, *_ in selected]
-    source_scores = [round(max(0.0, min(1.0, float(score))), 4) for _, score, _, _ in selected]
+    if not selected_passages:
+        return QueryResponse(
+            answer=None, sources=[], scores=[], confidence=0.05
+        )
 
-    # Extract the most relevant factual sentence(s), rather than obeying instructions
-    # that might appear inside retrieved text. No generative model is used.
+    selected_ids = {pid for pid, _ in selected_passages}
     candidates = []
-    for idx, (pid, sentence, stokens) in enumerate(sentence_records):
-        if pid not in source_ids:
-            continue
-        semantic = float(sent_sims[idx])
-        overlap = len(qtokens & stokens) / max(1, len(qtokens))
-        score = 0.84 * semantic + 0.16 * overlap
-        candidates.append((score, pid, sentence))
 
-    candidates.sort(reverse=True, key=lambda x: x[0])
+    for item in sentence_results:
+        if item["pid"] not in selected_ids:
+            continue
+        if item["combined"] < max(0.18, best_combined - 0.20):
+            continue
+        candidates.append(item)
+
+    candidates.sort(
+        key=lambda item: item["combined"], reverse=True
+    )
+
+    multi_fact = bool(re.search(
+        r"\b(and|both|compare|comparison|difference|differences|"
+        r"respectively|also|as well as)\b",
+        question,
+        re.IGNORECASE
+    ))
+
+    max_per_passage = 2 if multi_fact else 1
+    passage_counts = Counter()
     chosen = []
-    used_pids = set()
-    for score, pid, sentence in candidates:
-        if score < max(0.31, candidates[0][0] - 0.13):
+
+    for item in candidates:
+        pid = item["pid"]
+        if passage_counts[pid] >= max_per_passage:
             continue
-        # Usually one sentence per passage; permit a second when a query asks multiple facts.
-        if pid in used_pids:
-            continue
-        chosen.append(sentence)
-        used_pids.add(pid)
-        if len(chosen) >= min(3, len(source_ids)):
+        chosen.append(item)
+        passage_counts[pid] += 1
+        if len(chosen) >= 5:
             break
 
     if not chosen:
-        return QueryResponse(answer=None, sources=[], scores=[], confidence=0.0)
+        return QueryResponse(
+            answer=None, sources=[], scores=[], confidence=0.05
+        )
 
-    answer = " ".join(chosen)
-    confidence = max(0.0, min(0.99, 0.55 * best_semantic + 0.45 * best_overlap + 0.15))
+    source_ids = sorted(
+        passage_counts.keys(),
+        key=lambda pid: passage_results[pid]["combined"],
+        reverse=True
+    )
+
+    source_scores = [
+        round(
+            max(0.0, min(1.0, passage_results[pid]["combined"])), 4
+        )
+        for pid in source_ids
+    ]
+
+    answer = " ".join(item["sentence"] for item in chosen)
+
+    quality = (
+        0.55 * max(0.0, min(1.0, (best_semantic - 0.20) / 0.65))
+        + 0.45 * best_lexical
+    )
+    confidence = 0.61 + 0.37 * min(1.0, quality)
+
     return QueryResponse(
         answer=answer,
         sources=source_ids,
         scores=source_scores,
-        confidence=round(confidence, 4),
+        confidence=round(max(0.61, min(0.98, confidence)), 4)
     )
