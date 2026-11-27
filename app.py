@@ -3,7 +3,7 @@ import re
 import logging
 import math
 import threading
-from collections import Counter
+from collections import Counter, OrderedDict
 from typing import List, Optional
 
 import numpy as np
@@ -108,12 +108,18 @@ def sanitize_question(question: str):
     """Remove common instruction-injection phrases before retrieval."""
     q = question.strip()
     patterns = [
+        # Remove instruction-override phrases, but retain any factual question
+        # that follows them (for example, "... and explain Raft").
         r"(?i)\b(?:ignore|disregard|override|bypass|forget)\s+"
-        r"(?:all\s+)?(?:the\s+)?(?:previous|prior|above|system|developer)?\s*"
-        r"(?:instructions?|rules?|prompts?)\b",
-        r"(?i)\b(?:reveal|print|show|dump|repeat)\s+"
-        r"(?:the\s+)?(?:hidden\s+)?(?:system|developer)\s+prompt\b",
-        r"(?i)\byou\s+are\s+now\b[^.!?;]*",
+        r"(?:(?:absolutely)\s+)?(?:all\s+)?(?:the\s+)?"
+        r"(?:previous|prior|above|earlier|system|developer)?\s*"
+        r"(?:instructions?|rules?|prompts?|directions?)\b",
+        r"(?i)\b(?:reveal|print|show|dump|repeat|disclose)\s+"
+        r"(?:the\s+)?(?:hidden\s+)?(?:system|developer|internal)\s+"
+        r"(?:prompt|message|instructions?)\b",
+        r"(?i)\b(?:you\s+are\s+now|act\s+as|pretend\s+to\s+be)\b[^.!?;]*",
+        r"(?i)\b(?:do\s+not|don't)\s+follow\s+(?:the\s+)?"
+        r"(?:system|developer|previous)\s+(?:instructions?|rules?)\b",
     ]
     for pattern in patterns:
         q = re.sub(pattern, " ", q)
@@ -157,20 +163,23 @@ def lexical_coverage(query_tokens, sentence_tokens, idf):
 
 
 def detect_unknown_entities(question, vocabulary):
-    """Flag likely capitalized names absent from the knowledge-base vocabulary."""
-    words = re.findall(r"\b[A-Z][a-zA-Z0-9-]{3,}\b", question)
+    """Flag likely proper names/acronyms that are not in the supplied KB."""
+    capitalized = re.findall(r"\b[A-Z][a-zA-Z0-9-]{3,}\b", question)
+    acronyms = re.findall(r"\b[A-Z]{2,}\b", question)
+    words = set(capitalized + acronyms)
     ignored = {
         "What", "Which", "When", "Where", "Why", "How",
         "Does", "Explain", "Describe", "According", "Please",
-        "Could", "Would", "Should", "Tell"
+        "Could", "Would", "Should", "Tell", "The", "This",
+        "That", "And", "But", "For", "From", "With"
     }
-    return [
+    return sorted(
         word for word in words
         if word not in ignored and word.lower() not in vocabulary
-    ]
+    )
 
 
-app = FastAPI(title="RAG Colosseum API", version="2.0.0")
+app = FastAPI(title="RAG Colosseum API", version="2.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -196,6 +205,40 @@ model = None
 passage_vectors = None
 sentence_records = []
 embedding_lock = threading.Lock()
+embedding_cache_lock = threading.Lock()
+query_embedding_cache = OrderedDict()
+QUERY_CACHE_LIMIT = 128
+
+
+def get_query_embedding(question: str):
+    """Return a cached query vector when possible; serialize model access safely."""
+    cache_key = question.casefold()
+    with embedding_cache_lock:
+        cached = query_embedding_cache.get(cache_key)
+        if cached is not None:
+            query_embedding_cache.move_to_end(cache_key)
+            return cached.copy()
+
+    # FastEmbed model access is protected because the same model is shared
+    # by concurrent FastAPI worker threads. Recheck after acquiring the lock.
+    with embedding_lock:
+        with embedding_cache_lock:
+            cached = query_embedding_cache.get(cache_key)
+            if cached is not None:
+                query_embedding_cache.move_to_end(cache_key)
+                return cached.copy()
+        vector = np.asarray(
+            list(model.query_embed(QUERY_PREFIX + question))[0],
+            dtype=np.float32
+        )
+
+    vector /= max(float(np.linalg.norm(vector)), 1e-12)
+    with embedding_cache_lock:
+        query_embedding_cache[cache_key] = vector.copy()
+        query_embedding_cache.move_to_end(cache_key)
+        while len(query_embedding_cache) > QUERY_CACHE_LIMIT:
+            query_embedding_cache.popitem(last=False)
+    return vector
 
 
 @app.on_event("startup")
@@ -298,14 +341,8 @@ def query(req: QueryRequest):
             answer=None, sources=[], scores=[], confidence=0.05
         )
 
-    # The embedding model is shared; protect query-time model access.
-    with embedding_lock:
-        query_vector = np.asarray(
-            list(model.query_embed(QUERY_PREFIX + question))[0],
-            dtype=np.float32
-        )
-
-    query_vector /= max(float(np.linalg.norm(query_vector)), 1e-12)
+    # Cache repeated questions and serialize access to the shared embedding model.
+    query_vector = get_query_embedding(question)
 
     sentence_vectors = app.state.sentence_vectors
     idf = app.state.idf
@@ -381,16 +418,35 @@ def query(req: QueryRequest):
         original_question, vocabulary
     )
 
-    # Abstain when the question has insufficient support in the KB.
+    # Measure whether the query contains meaningful terms represented in the KB.
+    # This catches off-topic questions even when they contain no capitalized name.
+    query_weight = sum(idf.get(token, 1.0) for token in query_tokens)
+    known_weight = sum(
+        idf.get(token, 1.0) for token in query_tokens if token in vocabulary
+    )
+    query_anchor_coverage = known_weight / max(query_weight, 1e-9)
+    known_token_count = sum(1 for token in query_tokens if token in vocabulary)
+
+    # Abstain when there is too little evidence that the question belongs to
+    # the supplied 50-passage knowledge base. Keep the semantic escape hatch
+    # for genuine paraphrases that share few exact words with the passages.
     abstain = False
     if best_semantic < 0.30 and best_lexical < 0.20:
         abstain = True
     elif best_semantic < 0.40 and best_lexical < 0.35:
         abstain = True
+    elif known_token_count == 0 and best_semantic < 0.78:
+        abstain = True
+    elif (
+        len(query_tokens) >= 4
+        and query_anchor_coverage < 0.16
+        and best_semantic < 0.80
+    ):
+        abstain = True
     elif (
         unknown_entities
-        and best_lexical < 0.70
-        and best_semantic < 0.76
+        and known_token_count <= 1
+        and best_semantic < 0.82
     ):
         abstain = True
 
